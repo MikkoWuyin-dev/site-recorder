@@ -16,6 +16,14 @@ npm run setup          # downloads Chromium once
 node site-recorder.mjs https://example.com --max-pages 10 --headed
 ```
 
+### Browser download failing? Use Edge or Chrome you already have
+```bash
+npm run setup:edge     # small download: just the video helper (ffmpeg)
+node site-recorder.mjs https://example.com --channel msedge
+```
+Use `--channel chrome` for Google Chrome. If even ffmpeg won't download, the script still runs and
+keeps all screenshots, it just skips the videos.
+
 ## Options
 | Flag | Default | What it does |
 |---|---|---|
@@ -23,6 +31,7 @@ node site-recorder.mjs https://example.com --max-pages 10 --headed
 | `--max-interactions` | 60 | Clicks per page (nested included) |
 | `--nest-depth` | 2 | Levels of menus to follow (0 = top level only) |
 | `--max-depth` | 5 | Link depth from the start URL |
+| `--channel` | — | `msedge` or `chrome`: use an installed browser instead of downloading Chromium |
 | `--concurrency` | 4 | Clicks recorded in parallel per page. Use 1 for small or fragile sites |
 | `--settle` | 1500 | ms to wait after each click |
 | `--viewport` | 1440x900 | Browser size |

@@ -20,6 +20,9 @@
  *   --auth <file>            Playwright storageState JSON, to crawl logged-in pages
  *   --unsafe                 Allow POST/PUT/PATCH/DELETE requests and "dangerous" buttons
  *   --headed                 Show the browser while it works
+ *   --channel <name>         Use a browser you already have instead of Playwright's Chromium:
+ *                            msedge (Microsoft Edge) or chrome (Google Chrome). Needs only:
+ *                            npx playwright install ffmpeg   (small; for videos)
  *   --concurrency <n>        Clicks recorded in parallel per page (default: 4). Use 1 for small/fragile sites
  *   --time-limit <min>       Stop gracefully after this many minutes and still build the ZIP
  *
@@ -59,6 +62,7 @@ const OPTS = {
   headed: Boolean(flag('headed', false)),
   timeLimit: Number(flag('time-limit', 0)),
   concurrency: Number(flag('concurrency', 4)),
+  channel: flag('channel', null),
 };
 const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 const OUT = path.resolve(flag('out', `recording-${new URL(START_URL).hostname}-${stamp}`));
@@ -111,13 +115,30 @@ async function autoScroll(page) {
   await page.waitForTimeout(500);
 }
 
-async function newContext(browser, video) {
-  const ctx = await browser.newContext({
+let videoDisabled = false;
+// Opens a fresh browser session + tab. With video, falls back to no video if ffmpeg is missing.
+async function openPage(browser, video) {
+  const base = {
     viewport: { width: VW, height: VH },
     storageState: OPTS.auth || undefined,
     acceptDownloads: false,
-    ...(video ? { recordVideo: { dir: video, size: { width: VW, height: VH } } } : {}),
-  });
+  };
+  let ctx, page;
+  if (video && !videoDisabled) {
+    try {
+      ctx = await browser.newContext({ ...base, recordVideo: { dir: video, size: { width: VW, height: VH } } });
+      page = await ctx.newPage(); // the ffmpeg check happens here
+    } catch (e) {
+      await ctx?.close().catch(() => {});
+      ctx = page = undefined;
+      if (!videoDisabled) {
+        videoDisabled = true;
+        log('⚠ Video recording unavailable, continuing with screenshots only.');
+        log('  Fix: run  npx playwright install ffmpeg  then re-run.');
+      }
+    }
+  }
+  if (!ctx) { ctx = await browser.newContext(base); page = await ctx.newPage(); }
   if (!OPTS.unsafe) {
     // Block anything that could change data on the server.
     await ctx.route('**/*', (route) => {
@@ -125,8 +146,10 @@ async function newContext(browser, video) {
       return ['GET', 'HEAD', 'OPTIONS'].includes(m) ? route.continue() : route.abort('blockedbyclient');
     });
   }
-  ctx.on('page', (p) => p.on('dialog', (d) => d.dismiss().catch(() => {})));
-  return ctx;
+  const onDialog = (p) => p.on('dialog', (d) => d.dismiss().catch(() => {}));
+  onDialog(page);
+  ctx.on('page', onDialog);
+  return { ctx, page };
 }
 
 // Find visible interactive elements; returns descriptors with their nth index for re-locating after reload.
@@ -181,7 +204,17 @@ async function main() {
   log(`Start: ${START_URL}`);
   log(`Output: ${OUT}  | safe mode: ${!OPTS.unsafe} | concurrency: ${OPTS.concurrency}`);
 
-  const browser = await chromium.launch({ headless: !OPTS.headed });
+  let browser;
+  try {
+    browser = await chromium.launch({ headless: !OPTS.headed, channel: OPTS.channel || undefined });
+  } catch (e) {
+    console.error(`\nCouldn't start the browser${OPTS.channel ? ` (${OPTS.channel})` : ''}.`);
+    console.error(OPTS.channel
+      ? `Is ${OPTS.channel === 'msedge' ? 'Microsoft Edge' : 'Google Chrome'} installed? Or drop --channel and run "npm run setup".`
+      : 'Run "npm run setup" to download Chromium, or use --channel msedge (Edge) / --channel chrome (Google Chrome) to use a browser you already have.');
+    console.error(`Details: ${String(e.message || e).split('\n')[0]}\n`);
+    process.exit(1);
+  }
   const queue = [{ url: normalize(START_URL, START_URL), depth: 0 }];
   const seen = new Set([queue[0].url]);
   const manifest = { startUrl: START_URL, startedAt: new Date().toISOString(), options: OPTS, pages: [] };
@@ -203,9 +236,8 @@ async function main() {
 
     // 1) Full-page screenshot + link discovery
     let candidates = [];
-    const ctx = await newContext(browser);
+    const { ctx, page } = await openPage(browser);
     try {
-      const page = await ctx.newPage();
       const res = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
       entry.status = res?.status() ?? null;
       await settle(page, 800);
@@ -261,8 +293,7 @@ async function main() {
           const base = `${pad(myN)}-L${level}-${c.tag}-${slug(c.label, 30)}`;
           const vidTmp = path.join(pageDir, 'interactions', '.tmp');
           const rec = { ...c, level, trail, name: base, before: null, after: null, video: null, result: null, revealed: 0 };
-          const ictx = await newContext(browser, vidTmp);
-          const page = await ictx.newPage();
+          const { ctx: ictx, page } = await openPage(browser, vidTmp);
           try {
             await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
             await settle(page, 600);
