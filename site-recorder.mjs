@@ -20,6 +20,7 @@
  *   --auth <file>            Playwright storageState JSON, to crawl logged-in pages
  *   --unsafe                 Allow POST/PUT/PATCH/DELETE requests and "dangerous" buttons
  *   --headed                 Show the browser while it works
+ *   --concurrency <n>        Clicks recorded in parallel per page (default: 4). Use 1 for small/fragile sites
  *   --time-limit <min>       Stop gracefully after this many minutes and still build the ZIP
  *
  * Safe mode (default): non-GET requests are blocked and buttons whose label looks
@@ -57,6 +58,7 @@ const OPTS = {
   unsafe: Boolean(flag('unsafe', false)),
   headed: Boolean(flag('headed', false)),
   timeLimit: Number(flag('time-limit', 0)),
+  concurrency: Number(flag('concurrency', 4)),
 };
 const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
 const OUT = path.resolve(flag('out', `recording-${new URL(START_URL).hostname}-${stamp}`));
@@ -177,7 +179,7 @@ async function main() {
     setTimeout(() => { stopRequested = true; log(`Time limit (${OPTS.timeLimit} min) reached — wrapping up.`); }, OPTS.timeLimit * 60000).unref();
   }
   log(`Start: ${START_URL}`);
-  log(`Output: ${OUT}  | safe mode: ${!OPTS.unsafe}`);
+  log(`Output: ${OUT}  | safe mode: ${!OPTS.unsafe} | concurrency: ${OPTS.concurrency}`);
 
   const browser = await chromium.launch({ headless: !OPTS.headed });
   const queue = [{ url: normalize(START_URL, START_URL), depth: 0 }];
@@ -235,82 +237,99 @@ async function main() {
     addCandidates(candidates, []);
     if (candidates.length) log(`  ${candidates.length} interactive elements on load`);
 
+    // Worker pool: --concurrency browser tabs pull click-paths from the shared list.
+    // A worker that finds the list empty waits while others are still running, because
+    // they may reveal nested items that get added to the list.
     let n = 0;
-    while (paths.length && !stopRequested) {
-      if (n >= OPTS.maxInteractions) {
-        paths.forEach((p) => entry.skipped.push({ ...p.at(-1), trail: p.map((s) => s.label).join(' › '), reason: 'over --max-interactions' }));
-        break;
-      }
-      const steps = paths.shift();
-      const c = steps.at(-1);
-      const level = steps.length - 1;
-      const trail = steps.map((s) => s.label || s.tag).join(' › ');
-      n++;
-      const base = `${pad(n)}-L${level}-${c.tag}-${slug(c.label, 30)}`;
-      const vidTmp = path.join(pageDir, 'interactions', '.tmp');
-      const rec = { ...c, level, trail, name: base, before: null, after: null, video: null, result: null, revealed: 0 };
-      const ictx = await newContext(browser, vidTmp);
-      const page = await ictx.newPage();
-      try {
-        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
-        await settle(page, 600);
-        // Replay the parent clicks (open the menu, etc.)
-        for (const parent of steps.slice(0, -1)) {
-          await findInteractions(page, { mark: true }); // keep the DOM state identical to discovery time
-          await act(page, parent);
-          await settle(page, Math.min(OPTS.settle, 800));
+    let active = 0;
+    const worker = async () => {
+      while (!stopRequested) {
+        if (!paths.length) {
+          if (active === 0) return;
+          await new Promise((r) => setTimeout(r, 200));
+          continue;
         }
-        await findInteractions(page, { mark: true }); // remember what's visible before the final click
-        const el = page.locator(INTERACTIVE).nth(c.index);
-        await el.scrollIntoViewIfNeeded({ timeout: 5000 });
-        // Highlight the target so the video shows what's being clicked.
-        await el.evaluate((node) => { node.style.outline = '3px solid #ff2d55'; node.style.outlineOffset = '2px'; }).catch(() => {});
-        await page.waitForTimeout(500);
-        await page.screenshot({ path: path.join(pageDir, 'interactions', `${base}-before.png`) });
-        rec.before = `${entry.dir}/interactions/${base}-before.png`;
-        await el.evaluate((node) => { node.style.outline = ''; node.style.outlineOffset = ''; }).catch(() => {});
+        if (n >= OPTS.maxInteractions) return;
+        const steps = paths.shift();
+        const c = steps.at(-1);
+        const level = steps.length - 1;
+        const trail = steps.map((s) => s.label || s.tag).join(' › ');
+        n++;
+        const myN = n;
+        active++;
+        try {
+          const base = `${pad(myN)}-L${level}-${c.tag}-${slug(c.label, 30)}`;
+          const vidTmp = path.join(pageDir, 'interactions', '.tmp');
+          const rec = { ...c, level, trail, name: base, before: null, after: null, video: null, result: null, revealed: 0 };
+          const ictx = await newContext(browser, vidTmp);
+          const page = await ictx.newPage();
+          try {
+            await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+            await settle(page, 600);
+            // Replay the parent clicks (open the menu, etc.)
+            for (const parent of steps.slice(0, -1)) {
+              await findInteractions(page, { mark: true }); // keep the DOM state identical to discovery time
+              await act(page, parent);
+              await settle(page, Math.min(OPTS.settle, 800));
+            }
+            await findInteractions(page, { mark: true }); // remember what's visible before the final click
+            const el = page.locator(INTERACTIVE).nth(c.index);
+            await el.scrollIntoViewIfNeeded({ timeout: 5000 });
+            // Highlight the target so the video shows what's being clicked.
+            await el.evaluate((node) => { node.style.outline = '3px solid #ff2d55'; node.style.outlineOffset = '2px'; }).catch(() => {});
+            await page.waitForTimeout(500);
+            await page.screenshot({ path: path.join(pageDir, 'interactions', `${base}-before.png`) });
+            rec.before = `${entry.dir}/interactions/${base}-before.png`;
+            await el.evaluate((node) => { node.style.outline = ''; node.style.outlineOffset = ''; }).catch(() => {});
 
-        const popupP = ictx.waitForEvent('page', { timeout: 3000 }).catch(() => null);
-        await act(page, c);
-        await settle(page);
-        const popup = await popupP;
-        if (popup) { rec.openedPopup = popup.url(); enqueue(popup.url(), url, depth + 1); await popup.close().catch(() => {}); }
+            const popupP = ictx.waitForEvent('page', { timeout: 3000 }).catch(() => null);
+            await act(page, c);
+            await settle(page);
+            const popup = await popupP;
+            if (popup) { rec.openedPopup = popup.url(); enqueue(popup.url(), url, depth + 1); await popup.close().catch(() => {}); }
 
-        await page.screenshot({ path: path.join(pageDir, 'interactions', `${base}-after.png`), fullPage: true });
-        rec.after = `${entry.dir}/interactions/${base}-after.png`;
-        if (page.url().startsWith('chrome-error://')) {
-          rec.result = 'blocked';
-          rec.error = 'tried to send data to the server (blocked in safe mode)';
-        } else {
-          const now = normalize(page.url(), url);
-          if (page.url() !== url && now !== url) {
-            rec.navigatedTo = page.url(); enqueue(page.url(), url, depth + 1);
-          } else if (level < OPTS.nestDepth) {
-            const revealed = await findInteractions(page, { onlyNew: true });
-            rec.revealed = revealed.length;
-            addCandidates(revealed, steps);
-          } else {
-            const revealed = await findInteractions(page, { onlyNew: true });
-            revealed.forEach((r) => entry.skipped.push({ ...r, trail: `${trail} › ${r.label}`, reason: 'deeper than --nest-depth' }));
-            if (revealed.length) rec.error = `${revealed.length} deeper item(s) not explored; raise --nest-depth`;
+            await page.screenshot({ path: path.join(pageDir, 'interactions', `${base}-after.png`), fullPage: true });
+            rec.after = `${entry.dir}/interactions/${base}-after.png`;
+            if (page.url().startsWith('chrome-error://')) {
+              rec.result = 'blocked';
+              rec.error = 'tried to send data to the server (blocked in safe mode)';
+            } else {
+              const now = normalize(page.url(), url);
+              if (page.url() !== url && now !== url) {
+                rec.navigatedTo = page.url(); enqueue(page.url(), url, depth + 1);
+              } else if (level < OPTS.nestDepth) {
+                const revealed = await findInteractions(page, { onlyNew: true });
+                rec.revealed = revealed.length;
+                addCandidates(revealed, steps);
+              } else {
+                const revealed = await findInteractions(page, { onlyNew: true });
+                revealed.forEach((r) => entry.skipped.push({ ...r, trail: `${trail} › ${r.label}`, reason: 'deeper than --nest-depth' }));
+                if (revealed.length) rec.error = `${revealed.length} deeper item(s) not explored; raise --nest-depth`;
+              }
+              rec.result = 'ok';
+            }
+          } catch (e) {
+            rec.result = 'failed';
+            rec.error = String(e.message || e).split('\n')[0];
           }
-          rec.result = 'ok';
+          const video = page.video();
+          await ictx.close();
+          if (video) {
+            const target = path.join(pageDir, 'interactions', `${base}.webm`);
+            await video.saveAs(target).catch(() => {});
+            await video.delete().catch(() => {});
+            if (fs.existsSync(target)) rec.video = `${entry.dir}/interactions/${base}.webm`;
+          }
+          entry.interactions.push(rec);
+          log(`   ${'  '.repeat(level)}${{ ok: '✓', blocked: '⊘' }[rec.result] || '✗'} ${trail}${rec.revealed ? ` (+${rec.revealed} revealed)` : ''}${rec.navigatedTo ? ` → ${rec.navigatedTo}` : ''}${rec.error ? ` (${rec.error})` : ''}`);
+        } finally {
+          active--;
         }
-      } catch (e) {
-        rec.result = 'failed';
-        rec.error = String(e.message || e).split('\n')[0];
       }
-      const video = page.video();
-      await ictx.close();
-      if (video) {
-        const target = path.join(pageDir, 'interactions', `${base}.webm`);
-        await video.saveAs(target).catch(() => {});
-        await video.delete().catch(() => {});
-        if (fs.existsSync(target)) rec.video = `${entry.dir}/interactions/${base}.webm`;
-      }
-      entry.interactions.push(rec);
-      log(`   ${'  '.repeat(level)}${{ ok: '✓', blocked: '⊘' }[rec.result] || '✗'} ${trail}${rec.revealed ? ` (+${rec.revealed} revealed)` : ''}${rec.navigatedTo ? ` → ${rec.navigatedTo}` : ''}${rec.error ? ` (${rec.error})` : ''}`);
-    }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, OPTS.concurrency) }, worker));
+    paths.forEach((p) => entry.skipped.push({ ...p.at(-1), trail: p.map((s) => s.label).join(' › '), reason: stopRequested ? 'run stopped early' : 'over --max-interactions' }));
+    entry.interactions.sort((a, b) => a.name.localeCompare(b.name));
     await fsp.rm(path.join(pageDir, 'interactions', '.tmp'), { recursive: true, force: true });
   }
 

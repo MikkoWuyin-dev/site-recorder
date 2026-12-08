@@ -23,6 +23,7 @@ node site-recorder.mjs https://example.com --max-pages 10 --headed
 | `--max-interactions` | 60 | Clicks per page (nested included) |
 | `--nest-depth` | 2 | Levels of menus to follow (0 = top level only) |
 | `--max-depth` | 5 | Link depth from the start URL |
+| `--concurrency` | 4 | Clicks recorded in parallel per page. Use 1 for small or fragile sites |
 | `--settle` | 1500 | ms to wait after each click |
 | `--viewport` | 1440x900 | Browser size |
 | `--time-limit` | off | Minutes before stopping gracefully (still zips) |
