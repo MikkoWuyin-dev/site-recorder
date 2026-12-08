@@ -20,6 +20,10 @@ on:
         description: 'How deep to follow menus (0 = top level only)'
         default: '2'
         type: string
+      concurrency:
+        description: 'Clicks recorded in parallel (1 = gentlest on the site)'
+        default: '4'
+        type: string
       unsafe:
         description: 'UNSAFE: allow form submits / delete / pay buttons'
         default: false
@@ -49,6 +53,7 @@ jobs:
           MAX_PAGES: ${{ inputs.max_pages }}
           MAX_INTERACTIONS: ${{ inputs.max_interactions }}
           NEST_DEPTH: ${{ inputs.nest_depth }}
+          CONCURRENCY: ${{ inputs.concurrency }}
           UNSAFE: ${{ inputs.unsafe }}
         run: |
           EXTRA=""
@@ -58,6 +63,7 @@ jobs:
             --max-pages "$MAX_PAGES" \
             --max-interactions "$MAX_INTERACTIONS" \
             --nest-depth "$NEST_DEPTH" \
+            --concurrency "$CONCURRENCY" \
             --time-limit 320 \
             $EXTRA
 
