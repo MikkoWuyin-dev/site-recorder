@@ -1,0 +1,9 @@
+{
+  "name": "site-recorder",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Crawl a site, screenshot every page, record every interaction, zip it all.",
+  "bin": { "site-recorder": "site-recorder.mjs" },
+  "scripts": { "setup": "npx playwright install chromium", "record": "node site-recorder.mjs" },
+  "dependencies": { "archiver": "^8.0.0", "playwright": "^1.63.0" }
+}

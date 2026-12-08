@@ -1,0 +1,72 @@
+name: Record website
+
+# Run it manually: Actions tab → "Record website" → Run workflow → fill in the boxes.
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'Website to record (e.g. https://example.com)'
+        required: true
+        type: string
+      max_pages:
+        description: 'Max pages to crawl'
+        default: '10'
+        type: string
+      max_interactions:
+        description: 'Max clicks per page (nested included)'
+        default: '60'
+        type: string
+      nest_depth:
+        description: 'How deep to follow menus (0 = top level only)'
+        default: '2'
+        type: string
+      unsafe:
+        description: 'UNSAFE: allow form submits / delete / pay buttons'
+        default: false
+        type: boolean
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350   # GitHub's hard limit is 6 hours per job
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      - name: Record
+        env:
+          URL: ${{ inputs.url }}
+          MAX_PAGES: ${{ inputs.max_pages }}
+          MAX_INTERACTIONS: ${{ inputs.max_interactions }}
+          NEST_DEPTH: ${{ inputs.nest_depth }}
+          UNSAFE: ${{ inputs.unsafe }}
+        run: |
+          EXTRA=""
+          if [ "$UNSAFE" = "true" ]; then EXTRA="--unsafe"; fi
+          node site-recorder.mjs "$URL" \
+            --out recording \
+            --max-pages "$MAX_PAGES" \
+            --max-interactions "$MAX_INTERACTIONS" \
+            --nest-depth "$NEST_DEPTH" \
+            --time-limit 320 \
+            $EXTRA
+
+      # Runs even if the recording was cut short, so you keep partial results.
+      - name: Upload ZIP
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          path: recording.zip
+          archive: false        # don't wrap our ZIP inside another ZIP
+          retention-days: 7
+          if-no-files-found: warn
